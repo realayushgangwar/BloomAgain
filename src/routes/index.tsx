@@ -16,10 +16,10 @@ export const Route = createFileRoute("/")({
   ssr: false,
   head: () => ({
     meta: [
-      { title: "Petal & Pardon — A 3D Blooming Flower Apology" },
-      { name: "description", content: "Send a 3D animated blooming flower with a personal apology addressed only to them." },
-      { property: "og:title", content: "Petal & Pardon — A 3D Blooming Flower Apology" },
-      { property: "og:description", content: "Send a 3D animated blooming flower with a personal apology addressed only to them." },
+      { title: "Bloom Again" },
+      { name: "description", content: "Some flowers for you" },
+      { property: "og:title", content: "Bloom Again" },
+      { property: "og:description", content: "Some flowers for you" },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],

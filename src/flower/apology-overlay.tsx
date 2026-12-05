@@ -53,12 +53,12 @@ export function SenderInterface({ onPreviewRecipient }: SenderInterfaceProps) {
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-5 sm:p-8">
       <header className="flex items-center justify-between">
         <span className="font-display text-lg font-medium tracking-wide text-foreground/85 sm:text-xl">
-          Petal &amp; Pardon
+          Bloom Again
         </span>
         <span className="text-xs tracking-wide text-muted-foreground">Drag to turn the bloom</span>
       </header>
 
-      <section className="pointer-events-auto mx-auto w-full max-w-md apology-card rounded-2xl p-6 sm:p-7">
+      <section className="pointer-events-auto mx-auto w-full max-w-md apology-card rounded-2xl p-5 sm:p-7">
         <p className="text-xs font-medium uppercase tracking-[0.2em] text-primary">
           Personalize your flower
         </p>
@@ -179,7 +179,7 @@ export function RecipientApologyOverlay({
         <span className="text-xs tracking-wide text-muted-foreground">Drag to turn the bloom</span>
       </header>
 
-      <section className="pointer-events-auto mx-auto w-full max-w-md apology-card rounded-2xl p-6 sm:p-7">
+      <section className="pointer-events-auto mx-auto w-full max-w-md apology-card rounded-2xl p-5 sm:p-7">
         {forgiven ? (
           <>
             <p className="text-xs font-medium uppercase tracking-[0.2em] text-primary">

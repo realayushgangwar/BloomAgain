@@ -1,7 +1,12 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { ContactShadows, Environment, Lightformer, OrbitControls } from "@react-three/drei";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+import { BokehPass } from "three/examples/jsm/postprocessing/BokehPass.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import {
   INITIAL_KINEMATICS,
   computeFlowerTargets,
@@ -12,226 +17,541 @@ import {
 import {
   createLeafGeometry,
   createLeafTexture,
+  createPetalBumpTexture,
   createPetalGeometry,
   createPetalTexture,
+  createSepalGeometry,
+  createTaperedStemGeometry,
+  createThornGeometry,
 } from "./petal-geometry";
 
+const GOLDEN_ANGLE = 2.39996323;
+const PETAL_COUNT = 42;
+
 interface PetalSpec {
-  ring: number;
+  index: number;
+  layerNorm: number; // 0 = innermost bud, 1 = outermost petal
   angle: number;
+  radius: number;
   scale: number;
   yOffset: number;
   closedTilt: number;
   openTilt: number;
+  rollZ: number;
   phase: number;
   tone: "inner" | "mid" | "outer";
+  geoVariant: "inner" | "mid" | "outer";
 }
 
-const RING_CONFIGS: readonly {
-  count: number;
-  scale: number;
-  yOffset: number;
-  closedTilt: number;
-  openTilt: number;
-  angleOffset: number;
-  tone: "inner" | "mid" | "outer";
-}[] = [
-  { count: 6, scale: 0.62, yOffset: 0.04, closedTilt: 0.2, openTilt: 0.72, angleOffset: 0.15, tone: "inner" },
-  { count: 8, scale: 0.82, yOffset: 0.01, closedTilt: 0.34, openTilt: 1.02, angleOffset: 0.52, tone: "inner" },
-  { count: 10, scale: 1.0, yOffset: -0.02, closedTilt: 0.5, openTilt: 1.28, angleOffset: 0.25, tone: "mid" },
-  { count: 10, scale: 1.14, yOffset: -0.06, closedTilt: 0.68, openTilt: 1.48, angleOffset: 0.58, tone: "outer" },
-];
-
-function buildPetalSpecs(): PetalSpec[] {
+function buildSpiralPetalSpecs(): PetalSpec[] {
   const specs: PetalSpec[] = [];
-  RING_CONFIGS.forEach((cfg, ring) => {
-    for (let i = 0; i < cfg.count; i++) {
-      const angle = (i / cfg.count) * Math.PI * 2 + cfg.angleOffset;
-      specs.push({
-        ring,
-        angle,
-        scale: cfg.scale * (0.95 + ((i * 7 + ring * 3) % 5) * 0.025),
-        yOffset: cfg.yOffset,
-        closedTilt: cfg.closedTilt,
-        openTilt: cfg.openTilt,
-        phase: ring * 0.9 + i * 0.55,
-        tone: cfg.tone,
-      });
-    }
-  });
+  for (let i = 0; i < PETAL_COUNT; i++) {
+    const t = i / (PETAL_COUNT - 1); // 0..1 from tight inner bud to outer guard petals
+    const angle = i * GOLDEN_ANGLE;
+    // Slight deterministic organic variation
+    const jitter = ((i * 17) % 11) / 11 - 0.5;
+
+    const radius = 0.025 + Math.pow(t, 1.35) * 0.29;
+    const scale = 0.44 + Math.pow(t, 0.85) * 0.68 + jitter * 0.05;
+    const yOffset = (1 - t) * 0.14 - t * 0.07;
+
+    // Tight upright bud in center, wider cupped petals outside
+    const closedTilt = 0.05 + Math.pow(t, 1.45) * 0.44 + jitter * 0.03;
+    const openTilt = 0.14 + Math.pow(t, 1.15) * 1.24 + jitter * 0.05;
+    const rollZ = jitter * 0.1;
+
+    const tone: "inner" | "mid" | "outer" =
+      t < 0.34 ? "inner" : t < 0.7 ? "mid" : "outer";
+    const geoVariant: "inner" | "mid" | "outer" =
+      t < 0.3 ? "inner" : t < 0.68 ? "mid" : "outer";
+
+    specs.push({
+      index: i,
+      layerNorm: t,
+      angle,
+      radius,
+      scale,
+      yOffset,
+      closedTilt,
+      openTilt,
+      rollZ,
+      phase: i * 0.43,
+      tone,
+      geoVariant,
+    });
+  }
   return specs;
 }
 
-interface BloomingFlowerProps {
-  apologyState: ApologyState;
-  onReady: () => void;
+interface RoseAssets {
+  innerGeo: THREE.BufferGeometry;
+  midGeo: THREE.BufferGeometry;
+  outerGeo: THREE.BufferGeometry;
+  leafGeo: THREE.BufferGeometry;
+  sepalGeo: THREE.BufferGeometry;
+  stemGeo: THREE.BufferGeometry;
+  thornGeo: THREE.BufferGeometry;
+  innerTex: THREE.CanvasTexture;
+  midTex: THREE.CanvasTexture;
+  outerTex: THREE.CanvasTexture;
+  bumpTex: THREE.CanvasTexture;
+  leafTex: THREE.CanvasTexture;
+  innerMat: THREE.MeshPhysicalMaterial;
+  midMat: THREE.MeshPhysicalMaterial;
+  outerMat: THREE.MeshPhysicalMaterial;
+  leafMat: THREE.MeshStandardMaterial;
+  stemMat: THREE.MeshStandardMaterial;
+  thornMat: THREE.MeshStandardMaterial;
 }
 
-function BloomingFlower({ apologyState, onReady }: BloomingFlowerProps) {
+interface RoseInstanceConfig {
+  position: [number, number, number];
+  rotation: [number, number, number];
+  scale: number;
+  phaseOffset: number;
+  isHero?: boolean;
+}
+
+const ROSE_CLUSTER: readonly RoseInstanceConfig[] = [
+  // Hero rose in the center
+  { position: [0, 0, 0], rotation: [0.06, 0, 0], scale: 1.0, phaseOffset: 0, isHero: true },
+  // Smaller companion roses behind it
+  { position: [-1.38, -0.34, -1.25], rotation: [0.12, 0.42, 0.14], scale: 0.68, phaseOffset: 1.7 },
+  { position: [1.42, -0.26, -1.18], rotation: [0.1, -0.45, -0.12], scale: 0.72, phaseOffset: 3.1 },
+  { position: [0.22, 0.24, -1.85], rotation: [0.08, 0.2, -0.06], scale: 0.58, phaseOffset: 4.4 },
+];
+
+const THORN_SPECS: readonly { y: number; angle: number; xOffset: number; zOffset: number }[] = [
+  { y: -0.45, angle: 0.4, xOffset: 0.02, zOffset: -0.01 },
+  { y: -0.92, angle: 2.6, xOffset: 0.01, zOffset: 0.02 },
+  { y: -1.42, angle: 4.5, xOffset: -0.05, zOffset: 0.03 },
+  { y: -1.92, angle: 1.2, xOffset: -0.06, zOffset: 0.05 },
+  { y: -2.35, angle: 3.8, xOffset: -0.03, zOffset: 0.03 },
+];
+
+interface SingleRoseProps {
+  config: RoseInstanceConfig;
+  assets: RoseAssets;
+  petalSpecs: PetalSpec[];
+  kinematicsRef: React.RefObject<FlowerKinematics>;
+  targetsRef: React.RefObject<ReturnType<typeof computeFlowerTargets>>;
+}
+
+function SingleRose({
+  config,
+  assets,
+  petalSpecs,
+  kinematicsRef,
+  targetsRef,
+}: SingleRoseProps) {
+  const plantRef = useRef<THREE.Group>(null);
+  const headRef = useRef<THREE.Group>(null);
+  const petalRefs = useRef<(THREE.Group | null)[]>([]);
+  const sepalRefs = useRef<(THREE.Mesh | null)[]>([]);
+
+  useFrame(() => {
+    const kin = kinematicsRef.current;
+    const targets = targetsRef.current;
+    if (!kin || !targets) return;
+
+    const t = kin.elapsed + config.phaseOffset;
+    const breath = Math.sin(t * 1.25) * 0.022;
+
+    if (plantRef.current) {
+      plantRef.current.rotation.z =
+        config.rotation[2] + Math.sin(t * 0.6 * targets.swaySpeed) * 0.04;
+      plantRef.current.rotation.x =
+        config.rotation[0] + Math.cos(t * 0.48 * targets.swaySpeed) * 0.026;
+      plantRef.current.position.y = Math.sin(t * 0.85) * 0.035;
+    }
+
+    if (headRef.current) {
+      headRef.current.rotation.x =
+        (config.isHero ? kin.bow : kin.bow * 0.7) + Math.sin(t * 0.8) * 0.02;
+      headRef.current.rotation.y = Math.sin(t * 0.32) * 0.1;
+    }
+
+    // Petals open smoothly layer by layer, from outside (layerNorm=1) to inside (layerNorm=0)
+    for (let i = 0; i < petalSpecs.length; i++) {
+      const group = petalRefs.current[i];
+      const spec = petalSpecs[i];
+      if (!group || !spec) continue;
+      const outerLead = spec.layerNorm * 0.36;
+      const localBloom = Math.max(
+        0,
+        Math.min(1, (kin.bloom * 1.25 + outerLead - 0.18) / 1.07),
+      );
+      const eased = localBloom * localBloom * (3 - 2 * localBloom);
+      const flutter = Math.sin(t * 1.35 + spec.phase) * (0.012 + kin.bloom * 0.014);
+      group.rotation.x =
+        spec.closedTilt + (spec.openTilt - spec.closedTilt) * eased + breath + flutter;
+    }
+
+    // Sepals curl downward as outer petals open
+    for (let s = 0; s < 5; s++) {
+      const sepal = sepalRefs.current[s];
+      if (!sepal) continue;
+      sepal.rotation.x = 1.45 + kin.bloom * 0.65;
+    }
+  });
+
+  return (
+    <group
+      position={config.position}
+      rotation={[0, config.rotation[1], 0]}
+      scale={config.scale}
+    >
+      <group ref={plantRef}>
+        {/* Tapered curved stem */}
+        <mesh geometry={assets.stemGeo} material={assets.stemMat} castShadow receiveShadow />
+
+        {/* Rose thorns along the stem */}
+        {THORN_SPECS.map((th, idx) => (
+          <group
+            key={idx}
+            position={[th.xOffset, th.y, th.zOffset]}
+            rotation={[0, th.angle, 0]}
+          >
+            <mesh
+              geometry={assets.thornGeo}
+              material={assets.thornMat}
+              position={[0, 0, 0.045]}
+              castShadow
+            />
+          </group>
+        ))}
+
+        {/* Compound serrated rose leaf cluster (right) */}
+        <group position={[0.04, -1.05, 0.02]} rotation={[0.92, 0.55, -0.42]}>
+          <mesh geometry={assets.leafGeo} material={assets.leafMat} castShadow receiveShadow />
+          <mesh
+            geometry={assets.leafGeo}
+            material={assets.leafMat}
+            position={[0.14, 0.18, 0.01]}
+            rotation={[0.08, 0, -0.58]}
+            scale={0.68}
+            castShadow
+          />
+          <mesh
+            geometry={assets.leafGeo}
+            material={assets.leafMat}
+            position={[-0.14, 0.18, 0.01]}
+            rotation={[0.08, 0, 0.58]}
+            scale={0.68}
+            castShadow
+          />
+        </group>
+
+        {/* Compound serrated rose leaf cluster (left, lower) */}
+        <group position={[-0.06, -1.58, 0.04]} rotation={[1.05, -2.35, 0.36]} scale={0.86}>
+          <mesh geometry={assets.leafGeo} material={assets.leafMat} castShadow receiveShadow />
+          <mesh
+            geometry={assets.leafGeo}
+            material={assets.leafMat}
+            position={[0.14, 0.16, 0.01]}
+            rotation={[0.08, 0, -0.56]}
+            scale={0.66}
+            castShadow
+          />
+          <mesh
+            geometry={assets.leafGeo}
+            material={assets.leafMat}
+            position={[-0.14, 0.16, 0.01]}
+            rotation={[0.08, 0, 0.56]}
+            scale={0.66}
+            castShadow
+          />
+        </group>
+
+        {/* Rose head */}
+        <group ref={headRef} position={[0, 0.04, 0]}>
+          {/* Swollen green receptacle / rose hip */}
+          <mesh position={[0, -0.09, 0]} scale={[1, 1.25, 1]} material={assets.stemMat}>
+            <sphereGeometry args={[0.165, 18, 14]} />
+          </mesh>
+
+          {/* Five pointed calyx sepals */}
+          {[0, 1, 2, 3, 4].map((idx) => (
+            <group key={idx} rotation={[0, (idx / 5) * Math.PI * 2, 0]} position={[0, -0.05, 0]}>
+              <mesh
+                ref={(el) => {
+                  sepalRefs.current[idx] = el;
+                }}
+                geometry={assets.sepalGeo}
+                material={assets.leafMat}
+                rotation={[1.45, 0, 0]}
+                position={[0, 0, 0.12]}
+                castShadow
+              />
+            </group>
+          ))}
+
+          {/* Spiral of 42 individual rose petals */}
+          {petalSpecs.map((spec, idx) => {
+            const mat =
+              spec.tone === "inner"
+                ? assets.innerMat
+                : spec.tone === "mid"
+                  ? assets.midMat
+                  : assets.outerMat;
+            const geo =
+              spec.geoVariant === "inner"
+                ? assets.innerGeo
+                : spec.geoVariant === "mid"
+                  ? assets.midGeo
+                  : assets.outerGeo;
+
+            return (
+              <group key={idx} rotation={[0, spec.angle, 0]} position={[0, spec.yOffset, 0]}>
+                <group
+                  ref={(el) => {
+                    petalRefs.current[idx] = el;
+                  }}
+                  position={[0, 0, spec.radius]}
+                  rotation={[spec.closedTilt, 0, spec.rollZ]}
+                  scale={spec.scale}
+                >
+                  <mesh geometry={geo} material={mat} castShadow receiveShadow />
+                </group>
+              </group>
+            );
+          })}
+        </group>
+      </group>
+    </group>
+  );
+}
+
+interface RoseClusterProps {
+  apologyState: ApologyState;
+  onReady: () => void;
+  isMobile: boolean;
+  isWeakDevice: boolean;
+}
+
+function RoseCluster({
+  apologyState,
+  onReady,
+  isMobile,
+  isWeakDevice,
+}: RoseClusterProps) {
   const readySignaled = useRef(false);
   const kinematicsRef = useRef<FlowerKinematics>({ ...INITIAL_KINEMATICS });
   const stateRef = useRef<ApologyState>(apologyState);
   stateRef.current = apologyState;
+  const targetsRef = useRef(computeFlowerTargets(apologyState));
 
-  const plantRef = useRef<THREE.Group>(null);
-  const headRef = useRef<THREE.Group>(null);
-  const petalRefs = useRef<(THREE.Group | null)[]>([]);
+  const fallingPetalsRef = useRef<THREE.InstancedMesh>(null);
   const motesRef = useRef<THREE.InstancedMesh>(null);
-  const coreLightRef = useRef<THREE.PointLight>(null);
 
-  const petalSpecs = useMemo(() => buildPetalSpecs(), []);
+  const petalSpecs = useMemo(() => buildSpiralPetalSpecs(), []);
 
-  const assets = useMemo(() => {
-    const innerGeo = createPetalGeometry(0.68, 1.05, 0.24, 0.12);
-    const outerGeo = createPetalGeometry(0.84, 1.22, 0.22, 0.22);
-    const leafGeo = createLeafGeometry(0.58, 1.25);
-    const sepalGeo = createLeafGeometry(0.24, 0.62);
+  const assets = useMemo<RoseAssets>(() => {
+    const innerGeo = createPetalGeometry({
+      width: 0.58,
+      length: 0.96,
+      cupDepth: 0.25,
+      rollBack: 0.08,
+      asymmetry: 0.02,
+    });
+    const midGeo = createPetalGeometry({
+      width: 0.72,
+      length: 1.08,
+      cupDepth: 0.24,
+      rollBack: 0.16,
+      asymmetry: 0.03,
+    });
+    const outerGeo = createPetalGeometry({
+      width: 0.86,
+      length: 1.18,
+      cupDepth: 0.21,
+      rollBack: 0.24,
+      asymmetry: 0.035,
+    });
+    const leafGeo = createLeafGeometry(0.46, 0.92);
+    const sepalGeo = createSepalGeometry(0.2, 0.56);
+    const thornGeo = createThornGeometry(0.13, 0.026);
 
     const stemCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0, -2.55, 0),
-      new THREE.Vector3(-0.08, -1.65, 0.06),
-      new THREE.Vector3(0.05, -0.75, -0.04),
+      new THREE.Vector3(0, -2.75, 0),
+      new THREE.Vector3(-0.08, -1.75, 0.06),
+      new THREE.Vector3(0.04, -0.82, -0.03),
       new THREE.Vector3(0, 0.02, 0),
     ]);
-    const stemGeo = new THREE.TubeGeometry(stemCurve, 28, 0.065, 12, false);
+    const stemGeo = createTaperedStemGeometry(stemCurve, 0.072, 0.046, 28, 12);
 
     const innerTex = createPetalTexture("inner");
     const midTex = createPetalTexture("mid");
     const outerTex = createPetalTexture("outer");
+    const bumpTex = createPetalBumpTexture();
     const leafTex = createLeafTexture();
 
-    const innerMat = new THREE.MeshStandardMaterial({
+    const sheenColor = new THREE.Color("#ff8ea3");
+    const innerMat = new THREE.MeshPhysicalMaterial({
       map: innerTex,
-      roughness: 0.58,
-      metalness: 0.02,
+      bumpMap: bumpTex,
+      bumpScale: 0.014,
+      roughness: 0.7,
+      metalness: 0.0,
+      sheen: 1.0,
+      sheenRoughness: 0.55,
+      sheenColor,
       side: THREE.DoubleSide,
     });
-    const midMat = new THREE.MeshStandardMaterial({
+    const midMat = new THREE.MeshPhysicalMaterial({
       map: midTex,
-      roughness: 0.56,
-      metalness: 0.02,
+      bumpMap: bumpTex,
+      bumpScale: 0.015,
+      roughness: 0.66,
+      metalness: 0.0,
+      sheen: 1.0,
+      sheenRoughness: 0.52,
+      sheenColor,
       side: THREE.DoubleSide,
     });
-    const outerMat = new THREE.MeshStandardMaterial({
+    const outerMat = new THREE.MeshPhysicalMaterial({
       map: outerTex,
-      roughness: 0.54,
-      metalness: 0.02,
+      bumpMap: bumpTex,
+      bumpScale: 0.016,
+      roughness: 0.64,
+      metalness: 0.0,
+      sheen: 1.0,
+      sheenRoughness: 0.5,
+      sheenColor,
       side: THREE.DoubleSide,
     });
     const leafMat = new THREE.MeshStandardMaterial({
       map: leafTex,
-      roughness: 0.64,
+      roughness: 0.58,
       metalness: 0.02,
       side: THREE.DoubleSide,
     });
     const stemMat = new THREE.MeshStandardMaterial({
-      color: "#436145",
+      color: "#2a472c",
       roughness: 0.72,
       metalness: 0.02,
     });
+    const thornMat = new THREE.MeshStandardMaterial({
+      color: "#4a332a",
+      roughness: 0.65,
+      metalness: 0.04,
+    });
 
-    return { innerGeo, outerGeo, leafGeo, sepalGeo, stemGeo, innerTex, midTex, outerTex, leafTex, innerMat, midMat, outerMat, leafMat, stemMat };
+    return {
+      innerGeo,
+      midGeo,
+      outerGeo,
+      leafGeo,
+      sepalGeo,
+      stemGeo,
+      thornGeo,
+      innerTex,
+      midTex,
+      outerTex,
+      bumpTex,
+      leafTex,
+      innerMat,
+      midMat,
+      outerMat,
+      leafMat,
+      stemMat,
+      thornMat,
+    };
   }, []);
 
   useEffect(() => {
     return () => {
       assets.innerGeo.dispose();
+      assets.midGeo.dispose();
       assets.outerGeo.dispose();
       assets.leafGeo.dispose();
       assets.sepalGeo.dispose();
       assets.stemGeo.dispose();
+      assets.thornGeo.dispose();
       assets.innerTex.dispose();
       assets.midTex.dispose();
       assets.outerTex.dispose();
+      assets.bumpTex.dispose();
       assets.leafTex.dispose();
       assets.innerMat.dispose();
       assets.midMat.dispose();
       assets.outerMat.dispose();
       assets.leafMat.dispose();
       assets.stemMat.dispose();
+      assets.thornMat.dispose();
     };
   }, [assets]);
 
-  const stamens = useMemo(() => {
-    const list: { x: number; z: number; h: number; tiltX: number; tiltZ: number }[] = [];
-    for (let i = 0; i < 24; i++) {
-      const r = 0.05 + (i / 24) * 0.2;
-      const a = i * 2.39996; // golden angle
-      list.push({
-        x: Math.cos(a) * r,
-        z: Math.sin(a) * r,
-        h: 0.26 + (1 - r * 2.5) * 0.14,
-        tiltX: Math.sin(a) * r * 1.4,
-        tiltZ: -Math.cos(a) * r * 1.4,
-      });
-    }
-    return list;
-  }, []);
+  const fallingPetalSeeds = useMemo(() => {
+    const count = isWeakDevice ? 14 : 30;
+    return Array.from({ length: count }, (_, i) => ({
+      x: (((i * 37) % 100) / 100 - 0.5) * 4.6,
+      y: (((i * 53) % 100) / 100) * 4.5 - 1.5,
+      z: (((i * 29) % 100) / 100 - 0.5) * 3.0 - 0.4,
+      speedY: 0.22 + ((i * 13) % 7) * 0.035,
+      swayAmp: 0.18 + ((i * 7) % 5) * 0.04,
+      rotSpeed: 0.4 + ((i * 11) % 5) * 0.15,
+      scale: 0.22 + ((i * 19) % 6) * 0.035,
+      phase: i * 1.1,
+    }));
+  }, [isWeakDevice]);
 
   const moteSeeds = useMemo(() => {
-    const list: { angle: number; radius: number; baseY: number; speed: number; size: number }[] = [];
-    for (let i = 0; i < 36; i++) {
-      const a = i * 2.39996;
-      list.push({
+    const count = isWeakDevice ? 16 : 32;
+    return Array.from({ length: count }, (_, i) => {
+      const a = i * GOLDEN_ANGLE;
+      return {
         angle: a,
-        radius: 0.65 + ((i * 19) % 10) * 0.18,
+        radius: 0.75 + ((i * 19) % 10) * 0.2,
         baseY: -0.6 + ((i * 13) % 12) * 0.24,
-        speed: 0.22 + ((i * 7) % 5) * 0.07,
-        size: 0.011 + ((i * 11) % 4) * 0.004,
-      });
-    }
-    return list;
-  }, []);
+        speed: 0.18 + ((i * 7) % 5) * 0.05,
+        size: 0.01 + ((i * 11) % 4) * 0.0035,
+      };
+    });
+  }, [isWeakDevice]);
 
   const dummy = useMemo(() => new THREE.Object3D(), []);
 
   useFrame((_, rawDelta) => {
     const targets = computeFlowerTargets(stateRef.current);
+    targetsRef.current = targets;
     const kin = kinematicsRef.current;
     stepFlowerKinematics(kin, targets, rawDelta);
 
     const t = kin.elapsed;
-    const breath = Math.sin(t * 1.35) * 0.028;
 
-    if (plantRef.current) {
-      plantRef.current.rotation.z = Math.sin(t * 0.65 * targets.swaySpeed) * 0.045;
-      plantRef.current.rotation.x = Math.cos(t * 0.5 * targets.swaySpeed) * 0.03;
-      plantRef.current.position.y = Math.sin(t * 0.9) * 0.045;
+    // Slowly falling rose petals
+    if (fallingPetalsRef.current) {
+      for (let i = 0; i < fallingPetalSeeds.length; i++) {
+        const p = fallingPetalSeeds[i];
+        const cycleY = 2.6 - ((2.6 - p.y + t * p.speedY) % 4.8);
+        const x = p.x + Math.sin(t * 0.9 + p.phase) * p.swayAmp;
+        const z = p.z + Math.cos(t * 0.7 + p.phase) * p.swayAmp * 0.6;
+        dummy.position.set(x, cycleY, z);
+        dummy.rotation.set(
+          t * p.rotSpeed + p.phase,
+          t * p.rotSpeed * 0.65,
+          Math.sin(t + p.phase) * 0.5,
+        );
+        dummy.scale.setScalar(p.scale);
+        dummy.updateMatrix();
+        fallingPetalsRef.current.setMatrixAt(i, dummy.matrix);
+      }
+      fallingPetalsRef.current.instanceMatrix.needsUpdate = true;
     }
 
-    if (headRef.current) {
-      headRef.current.rotation.x = kin.bow + Math.sin(t * 0.85) * 0.025;
-      headRef.current.rotation.y = Math.sin(t * 0.35) * 0.12;
-    }
-
-    for (let i = 0; i < petalSpecs.length; i++) {
-      const group = petalRefs.current[i];
-      const spec = petalSpecs[i];
-      if (!group || !spec) continue;
-      // Outer rings open slightly earlier than inner rings for a natural unfurl
-      const ringOffset = (3 - spec.ring) * 0.08;
-      const localBloom = Math.max(0, Math.min(1, (kin.bloom + ringOffset) / (1 + ringOffset * 0.4)));
-      const eased = localBloom * localBloom * (3 - 2 * localBloom);
-      const flutter = Math.sin(t * 1.5 + spec.phase) * (0.018 + kin.bloom * 0.018);
-      const tilt = spec.closedTilt + (spec.openTilt - spec.closedTilt) * eased + breath + flutter;
-      group.rotation.x = tilt;
-    }
-
-    if (coreLightRef.current) {
-      coreLightRef.current.intensity = 0.5 + kin.radiance * 2.2 + Math.sin(t * 2.1) * 0.15;
-    }
-
+    // Subtle floating warm light motes
     if (motesRef.current) {
-      const liftBoost = 0.6 + kin.radiance * 1.1;
+      const liftBoost = 0.6 + kin.radiance * 0.9;
       for (let i = 0; i < moteSeeds.length; i++) {
         const m = moteSeeds[i];
-        if (!m) continue;
-        const cycle = (m.baseY + t * m.speed * liftBoost + 1.2) % 3.4 - 0.9;
-        const orbit = m.angle + t * 0.22;
-        const r = m.radius + Math.sin(t * 0.9 + i) * 0.12;
+        const cycle = ((m.baseY + t * m.speed * liftBoost + 1.2) % 3.4) - 0.9;
+        const orbit = m.angle + t * 0.18;
+        const r = m.radius + Math.sin(t * 0.8 + i) * 0.12;
         dummy.position.set(Math.cos(orbit) * r, cycle, Math.sin(orbit) * r);
         const fade = Math.sin(Math.max(0, Math.min(1, (cycle + 0.9) / 3.4)) * Math.PI);
-        const s = m.size * fade * (0.65 + kin.radiance * 0.85);
+        const s = m.size * fade * (0.65 + kin.radiance * 0.75);
+        dummy.rotation.set(0, 0, 0);
         dummy.scale.setScalar(Math.max(0.001, s));
         dummy.updateMatrix();
         motesRef.current.setMatrixAt(i, dummy.matrix);
@@ -245,84 +565,88 @@ function BloomingFlower({ apologyState, onReady }: BloomingFlowerProps) {
     }
   });
 
+  // Shift rose cluster up on mobile so it stays clear of the bottom overlay card
+  const clusterY = isMobile ? 0.82 : 0.32;
+
   return (
-    <group position={[0, 0.42, 0]}>
-      <group ref={plantRef}>
-        {/* Curved botanical stem */}
-        <mesh geometry={assets.stemGeo} material={assets.stemMat} castShadow receiveShadow />
+    <group position={[0, clusterY, 0]}>
+      {ROSE_CLUSTER.map((cfg, idx) => (
+        <SingleRose
+          key={idx}
+          config={cfg}
+          assets={assets}
+          petalSpecs={petalSpecs}
+          kinematicsRef={kinematicsRef}
+          targetsRef={targetsRef}
+        />
+      ))}
 
-        {/* Two sculptural stem leaves */}
-        <group position={[0.04, -1.05, 0.02]} rotation={[0.95, 0.55, -0.45]}>
-          <mesh geometry={assets.leafGeo} material={assets.leafMat} castShadow receiveShadow />
-        </group>
-        <group position={[-0.06, -1.52, 0.04]} rotation={[1.05, -2.35, 0.38]} scale={0.86}>
-          <mesh geometry={assets.leafGeo} material={assets.leafMat} castShadow receiveShadow />
-        </group>
+      {/* Slowly falling rose petals (instanced, reusing outer petal geometry & material) */}
+      <instancedMesh
+        ref={fallingPetalsRef}
+        args={[assets.outerGeo, assets.outerMat, fallingPetalSeeds.length]}
+      />
 
-        {/* Flower head */}
-        <group ref={headRef} position={[0, 0.04, 0]}>
-          {/* Green receptacle & calyx sepals */}
-          <mesh position={[0, -0.07, 0]} material={assets.stemMat}>
-            <sphereGeometry args={[0.19, 18, 14]} />
-          </mesh>
-          {[0, 1, 2, 3, 4].map((idx) => (
-            <group key={idx} rotation={[0, (idx / 5) * Math.PI * 2, 0]} position={[0, -0.06, 0]}>
-              <mesh geometry={assets.sepalGeo} material={assets.leafMat} rotation={[1.82, 0, 0]} />
-            </group>
-          ))}
-
-          {/* Warm golden stamen heart */}
-          <pointLight ref={coreLightRef} position={[0, 0.32, 0]} color="#ffd58a" distance={3.2} decay={2} intensity={1.1} />
-          <mesh position={[0, 0.06, 0]}>
-            <sphereGeometry args={[0.16, 16, 14]} />
-            <meshStandardMaterial color="#d89b32" roughness={0.5} emissive="#a86414" emissiveIntensity={0.25} />
-          </mesh>
-          {stamens.map((st, idx) => (
-            <group key={idx} position={[st.x, 0.06, st.z]} rotation={[st.tiltX, 0, st.tiltZ]}>
-              <mesh position={[0, st.h * 0.5, 0]}>
-                <cylinderGeometry args={[0.008, 0.011, st.h, 6]} />
-                <meshStandardMaterial color="#e8b85b" roughness={0.55} />
-              </mesh>
-              <mesh position={[0, st.h, 0]}>
-                <sphereGeometry args={[0.025, 8, 8]} />
-                <meshStandardMaterial color="#f8d275" roughness={0.4} emissive="#d49328" emissiveIntensity={0.35} />
-              </mesh>
-            </group>
-          ))}
-
-          {/* Layered unfurling petals */}
-          {petalSpecs.map((spec, idx) => {
-            const mat =
-              spec.tone === "inner"
-                ? assets.innerMat
-                : spec.tone === "mid"
-                  ? assets.midMat
-                  : assets.outerMat;
-            const geo = spec.ring < 2 ? assets.innerGeo : assets.outerGeo;
-            return (
-              <group key={idx} rotation={[0, spec.angle, 0]} position={[0, spec.yOffset, 0]}>
-                <group
-                  ref={(el) => {
-                    petalRefs.current[idx] = el;
-                  }}
-                  rotation={[spec.closedTilt, 0, 0]}
-                  scale={spec.scale}
-                >
-                  <mesh geometry={geo} material={mat} castShadow receiveShadow />
-                </group>
-              </group>
-            );
-          })}
-        </group>
-      </group>
-
-      {/* Rising sunlit pollen motes */}
+      {/* Soft ambient motes */}
       <instancedMesh ref={motesRef} args={[undefined, undefined, moteSeeds.length]}>
         <sphereGeometry args={[1, 8, 8]} />
-        <meshStandardMaterial color="#f5cf82" emissive="#e5a94c" emissiveIntensity={0.7} roughness={0.35} />
+        <meshStandardMaterial
+          color="#ffdca8"
+          emissive="#f5b873"
+          emissiveIntensity={0.65}
+          roughness={0.35}
+        />
       </instancedMesh>
     </group>
   );
+}
+
+/**
+ * Gentle bloom + subtle depth-of-field post-processing on capable devices.
+ */
+function PostEffects({ enabled }: { enabled: boolean }) {
+  const { gl, scene, camera, size } = useThree();
+
+  const composer = useMemo(() => {
+    if (!enabled) return null;
+    const comp = new EffectComposer(gl);
+    comp.addPass(new RenderPass(scene, camera));
+    const bloom = new UnrealBloomPass(
+      new THREE.Vector2(size.width, size.height),
+      0.16, // gentle strength — never washes out petal detail
+      0.38, // soft radius
+      0.86, // high threshold so only highlights bloom
+    );
+    comp.addPass(bloom);
+
+    const bokeh = new BokehPass(scene, camera, {
+      focus: 5.5,
+      aperture: 0.00014,
+      maxblur: 0.0035,
+    });
+    comp.addPass(bokeh);
+    comp.addPass(new OutputPass());
+    return comp;
+  }, [enabled, gl, scene, camera]);
+
+  useEffect(() => {
+    if (!composer) return;
+    composer.setSize(size.width, size.height);
+  }, [composer, size.width, size.height]);
+
+  useEffect(() => {
+    return () => {
+      composer?.dispose();
+    };
+  }, [composer]);
+
+  useFrame(() => {
+    if (composer) {
+      composer.render();
+    }
+  }, 1);
+
+  return null;
 }
 
 export interface FlowerSceneProps {
@@ -331,52 +655,120 @@ export interface FlowerSceneProps {
 }
 
 export function FlowerScene({ apologyState, onReady }: FlowerSceneProps) {
+  const [deviceInfo, setDeviceInfo] = useState({
+    isMobile: false,
+    isWeakDevice: false,
+  });
+
+  useEffect(() => {
+    const update = () => {
+      const isMobile = window.innerWidth < 768;
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const lowCores =
+        typeof navigator.hardwareConcurrency === "number" &&
+        navigator.hardwareConcurrency <= 4;
+      setDeviceInfo({
+        isMobile,
+        isWeakDevice: isMobile || reducedMotion || lowCores,
+      });
+    };
+    update();
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+
+  const cameraPos: [number, number, number] = deviceInfo.isMobile
+    ? [0.25, 2.05, 6.8]
+    : [0.35, 1.95, 5.45];
+
+  const orbitTarget: [number, number, number] = deviceInfo.isMobile
+    ? [0, -0.15, 0]
+    : [0, 0.1, 0];
+
   return (
     <Canvas
       shadows
-      dpr={[1, 2]}
-      camera={{ position: [0.35, 2.05, 5.45], fov: 36, near: 0.1, far: 30 }}
-      gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.05 }}
+      dpr={deviceInfo.isMobile ? [1, 1.5] : [1, 2]}
+      camera={{ position: cameraPos, fov: 36, near: 0.1, far: 30 }}
+      gl={{
+        antialias: true,
+        toneMapping: THREE.ACESFilmicToneMapping,
+        toneMappingExposure: 1.04,
+      }}
     >
       <color attach="background" args={["#f7f1ec"]} />
-      <fog attach="fog" args={["#f7f1ec", 8.5, 18]} />
+      <fog attach="fog" args={["#f7f1ec", 9.0, 19]} />
 
-      <hemisphereLight args={["#fff8f0", "#d9c2b8", 0.95]} />
+      <hemisphereLight args={["#fff6ee", "#cbb3aa", 0.9]} />
+
+      {/* Warm key light with soft shadows */}
       <directionalLight
         position={[4.2, 6.2, 4.5]}
-        intensity={1.75}
-        color="#fff0dc"
+        intensity={1.85}
+        color="#ffeedb"
         castShadow
-        shadow-mapSize-width={1024}
-        shadow-mapSize-height={1024}
+        shadow-mapSize-width={deviceInfo.isWeakDevice ? 512 : 1024}
+        shadow-mapSize-height={deviceInfo.isWeakDevice ? 512 : 1024}
+        shadow-radius={4}
         shadow-bias={-0.0004}
       />
-      <directionalLight position={[-4.5, 2.8, -3.2]} intensity={0.7} color="#f7c8d2" />
+
+      {/* Pink rim light to catch the velvet sheen on petal edges */}
+      <directionalLight position={[-4.5, 3.2, -3.5]} intensity={1.15} color="#ff9ebc" />
+
+      {/* Subtle warm under-fill */}
+      <pointLight position={[0.5, -0.5, 2.5]} intensity={0.45} color="#ffd8c2" distance={6} />
 
       {/* Local image-based lighting — zero external CDN fetches */}
       <Environment resolution={256}>
-        <Lightformer intensity={2.2} color="#fff6eb" position={[0, 5, 2]} scale={[8, 6, 1]} />
-        <Lightformer intensity={1.3} color="#ffd8de" position={[-5, 2, -2]} rotation-y={Math.PI / 2} scale={[8, 4, 1]} />
-        <Lightformer intensity={1.1} color="#e8eef7" position={[5, 1, -1]} rotation-y={-Math.PI / 2} scale={[8, 4, 1]} />
+        <Lightformer intensity={2.1} color="#fff6eb" position={[0, 5, 2]} scale={[8, 6, 1]} />
+        <Lightformer
+          intensity={1.5}
+          color="#ffb8cc"
+          position={[-5, 2, -2]}
+          rotation-y={Math.PI / 2}
+          scale={[8, 4, 1]}
+        />
+        <Lightformer
+          intensity={1.0}
+          color="#e8eef7"
+          position={[5, 1, -1]}
+          rotation-y={-Math.PI / 2}
+          scale={[8, 4, 1]}
+        />
       </Environment>
 
-      <BloomingFlower apologyState={apologyState} onReady={onReady} />
+      <RoseCluster
+        apologyState={apologyState}
+        onReady={onReady}
+        isMobile={deviceInfo.isMobile}
+        isWeakDevice={deviceInfo.isWeakDevice}
+      />
 
-      <ContactShadows position={[0, -2.2, 0]} opacity={0.28} scale={6.5} blur={2.6} far={4} color="#6b4448" />
+      <ContactShadows
+        position={[0, deviceInfo.isMobile ? -1.8 : -2.3, 0]}
+        opacity={0.26}
+        scale={7}
+        blur={2.8}
+        far={4.5}
+        color="#5e3a3e"
+      />
 
       <OrbitControls
         enablePan={false}
         enableZoom={true}
         minDistance={3.2}
-        maxDistance={7.2}
+        maxDistance={8.2}
         minPolarAngle={Math.PI * 0.18}
         maxPolarAngle={Math.PI * 0.62}
-        target={[0, 0.1, 0]}
+        target={orbitTarget}
         autoRotate
-        autoRotateSpeed={0.55}
+        autoRotateSpeed={0.5}
         enableDamping
         dampingFactor={0.06}
       />
+
+      <PostEffects enabled={!deviceInfo.isWeakDevice} />
     </Canvas>
   );
 }
